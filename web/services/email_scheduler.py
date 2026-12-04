@@ -42,6 +42,40 @@ def _to_local(dt: datetime) -> datetime:
     return dt.astimezone(SCHEDULER_TIMEZONE)
 
 
+def snap_last_sent_to_slot(
+    pref: UserEmailPref, now: datetime | None = None
+) -> datetime:
+    """Return the most-recent scheduled slot at-or-before ``now``, in UTC.
+
+    Anchors ``last_sent_at`` to the user's scheduled slot rather than actual
+    SMTP completion time. Without this, the strict ``now >= last + gap days``
+    gate drifts later every week by however long the previous send took
+    (~13 min observed), eventually skipping whole hours.
+    """
+    if now is None:
+        now = datetime.now(timezone.utc)
+    now_local = _to_local(now)
+    try:
+        h, m = (int(x) for x in pref.time_of_day.split(":"))
+    except (AttributeError, ValueError):
+        h, m = 0, 0
+
+    if pref.frequency == "daily":
+        slot = now_local.replace(hour=h, minute=m, second=0, microsecond=0)
+        if slot > now_local:
+            slot -= timedelta(days=1)
+    else:
+        target_dow = pref.day_of_week  # 0=Mon..6=Sun
+        days_back = (now_local.weekday() - target_dow) % 7
+        slot = (now_local - timedelta(days=days_back)).replace(
+            hour=h, minute=m, second=0, microsecond=0
+        )
+        if slot > now_local:
+            slot -= timedelta(days=7)
+
+    return slot.astimezone(timezone.utc)
+
+
 async def get_users_due_for_email(
     db: AsyncSession, *, now: datetime | None = None
 ) -> list[User]:
@@ -193,6 +227,6 @@ async def record_email_sent(
         )
         pref = pref_result.scalar_one_or_none()
         if pref:
-            pref.last_sent_at = datetime.now(timezone.utc)
+            pref.last_sent_at = snap_last_sent_to_slot(pref)
 
     await db.flush()

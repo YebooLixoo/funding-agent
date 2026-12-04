@@ -76,7 +76,7 @@ government:
   web_sources:
     - name: doe
       label: "DOE Funding Opportunities"
-      url: "https://www.energy.gov/funding-financing"
+      url: "https://www.energy.gov/funding-opportunities"
       relevance: high
 
     - name: usdot
@@ -101,7 +101,7 @@ government:
 
     - name: onr_yip
       label: "ONR Young Investigator Program"
-      url: "https://www.nre.navy.mil/education-outreach/sponsored-research/yip"
+      url: "https://www.onr.navy.mil/education-outreach/sponsored-research/yip"
       relevance: high
 
     - name: fhwa

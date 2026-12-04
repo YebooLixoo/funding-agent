@@ -16,8 +16,13 @@
     </array>
     <key>WorkingDirectory</key>
     <string>/Users/boyu/funding-agent</string>
-    <key>StartInterval</key>
-    <integer>3600</integer>
+    <!-- Fires every hour at xx:00 (top of the hour) so admin's Thu 20:00 pref
+         dispatches at 20:00 sharp, not at an arbitrary offset like 20:47. -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
     <key>StandardOutPath</key>
     <string>/Users/boyu/funding-agent/outputs/logs/cli-email.log</string>
     <key>StandardErrorPath</key>
