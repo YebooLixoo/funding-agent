@@ -11,6 +11,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Optional
 
+from src import llm_health
 from src.models import Opportunity, next_quarter_deadline, title_derived_source_id
 from src.utils import parse_date
 
@@ -197,6 +198,7 @@ class OpportunityValidator:
         """
         client = self._get_client()
         if client is None:
+            llm_health.record_failure("validator", llm_health.NO_CLIENT)
             logger.warning(f"Validator unavailable, skipping {label}")
             return []
 
@@ -220,7 +222,8 @@ class OpportunityValidator:
             )
             raw = response.choices[0].message.content.strip()
             return self._parse_page_response(raw, url, source_name, source_type)
-        except Exception:
+        except Exception as exc:
+            llm_health.record_failure("validator", exc)
             logger.exception(f"Page validation failed for {label}")
             return []
 
@@ -251,6 +254,7 @@ class OpportunityValidator:
         """
         client = self._get_client()
         if client is None:
+            llm_health.record_failure("validator", llm_health.NO_CLIENT)
             logger.warning(f"Validator unavailable, skipping {label}")
             return "irrelevant", [], []
 
@@ -280,7 +284,8 @@ class OpportunityValidator:
             )
             raw = response.choices[0].message.content.strip()
             return self._parse_classify_response(raw, url, source_name, source_type)
-        except Exception:
+        except Exception as exc:
+            llm_health.record_failure("validator", exc)
             logger.exception(f"Page classification failed for {label}")
             return "irrelevant", [], []
 
@@ -342,6 +347,7 @@ class OpportunityValidator:
         """
         client = self._get_client()
         if client is None:
+            llm_health.record_failure("validator", llm_health.NO_CLIENT)
             return True, 0.5, "Validator unavailable, accepting by default"
 
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -365,7 +371,8 @@ class OpportunityValidator:
             )
             raw = response.choices[0].message.content.strip()
             return self._parse_item_response(raw)
-        except Exception:
+        except Exception as exc:
+            llm_health.record_failure("validator", exc)
             logger.exception(f"Item validation failed for: {title[:60]}")
             return True, 0.5, "Validation error, accepting by default"
 

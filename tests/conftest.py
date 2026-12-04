@@ -6,6 +6,7 @@ fixture. Used by Tasks 5-15 of the consolidation plan.
 
 from __future__ import annotations
 
+import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -13,6 +14,23 @@ import web.models  # noqa: F401 — register all model tables on Base
 from web.database import Base
 
 TEST_DB_URL = "sqlite+aiosqlite:///:memory:"
+
+
+@pytest.fixture(autouse=True)
+def _no_history_publish(monkeypatch):
+    """Never run real ``git`` during tests.
+
+    The dispatcher publishes the static history page via ``git commit``/``push``
+    after a successful admin send (``_publish_history_page``). Stub it out for
+    every test so the suite can never mutate the repo or hit the network. The
+    publish logic itself is covered directly in ``tests/test_history_publish.py``
+    by patching ``subprocess`` instead.
+    """
+    try:
+        import web.services.email_dispatcher as _ed
+        monkeypatch.setattr(_ed, "_publish_history_page", lambda: None, raising=False)
+    except ImportError:
+        pass
 
 
 @pytest_asyncio.fixture

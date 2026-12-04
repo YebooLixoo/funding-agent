@@ -7,6 +7,7 @@ import os
 from dataclasses import replace
 from typing import Optional
 
+from src import llm_health
 from src.models import Opportunity
 from src.utils import format_date
 
@@ -54,6 +55,7 @@ class Summarizer:
         """
         client = self._get_client()
         if client is None:
+            llm_health.record_failure("summarizer", llm_health.NO_CLIENT)
             return self._template_summary(opp)
 
         try:
@@ -76,7 +78,8 @@ class Summarizer:
             )
             return response.choices[0].message.content.strip()
 
-        except Exception:
+        except Exception as exc:
+            llm_health.record_failure("summarizer", exc)
             logger.exception(f"Summarization failed for: {opp.title[:60]}")
             return self._template_summary(opp)
 

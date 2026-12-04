@@ -7,6 +7,7 @@ import os
 from dataclasses import replace
 from typing import Optional
 
+from src import llm_health
 from src.models import Opportunity
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,7 @@ class LLMFilter:
         """
         client = self._get_client()
         if client is None:
+            llm_health.record_failure("llm_filter", llm_health.NO_CLIENT)
             return opp.relevance_score, "LLM unavailable, using keyword score"
 
         try:
@@ -96,7 +98,8 @@ class LLMFilter:
             response_text = response.choices[0].message.content
             return self._parse_response(response_text)
 
-        except Exception:
+        except Exception as exc:
+            llm_health.record_failure("llm_filter", exc)
             logger.exception(f"LLM evaluation failed for: {opp.title[:60]}")
             return opp.relevance_score, "LLM evaluation failed"
 

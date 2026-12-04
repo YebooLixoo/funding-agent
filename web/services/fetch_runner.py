@@ -22,12 +22,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from omegaconf import OmegaConf
 from sqlalchemy import select
 
+from src import llm_health
 from src.fetcher import get_fetcher
 from src.fetcher.grants_gov import GrantsGovFetcher
 from src.fetcher.web_scraper import WebScraperFetcher
@@ -35,7 +36,7 @@ from src.filter.keyword_filter import FilterConfig, KeywordFilter
 from src.filter.llm_filter import LLMFilter
 from src.models import Opportunity
 from src.summarizer import Summarizer
-from src.utils import last_thursday_noon_mt, now_mt
+from src.utils import MOUNTAIN_TZ, last_thursday_noon_mt, now_mt
 from web.config import get_settings
 from web.database import async_session
 from web.models.fetch_history import FetchHistory
@@ -48,12 +49,20 @@ from web.services.opportunity_writer import titles_match, upsert_opportunity
 
 logger = logging.getLogger(__name__)
 
+# How far back a catch-up window may reach after failed / LLM-degraded runs.
+MAX_CATCHUP_DAYS = 56
+
 
 @dataclass
 class FetchResult:
     stored_count: int
     fetch_history_id: int | None
     errors: list[str] = field(default_factory=list)
+    # Swallowed OpenAI failures by component (src.llm_health). Non-empty means
+    # the LLM steps silently degraded, so this run doesn't count as covering
+    # its window (see _resolve_window_start).
+    llm_failures: dict[str, int] = field(default_factory=dict)
+    llm_last_error: str | None = None  # text of the latest swallowed OpenAI error
 
 
 # --- Public entry point ----------------------------------------------------
@@ -76,7 +85,8 @@ async def run_fetch(
     admin_id, by_source, filter_kws = await _load_config(settings)
 
     # Phase 2 — remote fetch + LLM (NO session held)
-    window_start = last_thursday_noon_mt()
+    llm_health.reset()
+    window_start = await _resolve_window_start(last_thursday_noon_mt())
     window_end = now_dt
 
     raw_opps, errors, sources_with_results = await _collect_opportunities(
@@ -87,6 +97,14 @@ async def run_fetch(
     # Title dedup AFTER filtering, so an irrelevant near-twin can't shadow a relevant one.
     unique = _batch_dedup(accepted)
     summarized = await _summarize_batch(unique, settings.llm_model)
+    llm_failures = llm_health.failures()
+    llm_last_error = llm_health.last_error()
+    if llm_failures:
+        logger.warning(
+            "%s. Recording this run as unsuccessful so the next run re-fetches "
+            "from %s.", _llm_failure_note(llm_failures, llm_last_error),
+            window_start.isoformat(),
+        )
 
     # Curated static entries (e.g. University of Utah internal grants, whose
     # detail pages sit behind campus SSO and can't be scraped). Pre-vetted, so
@@ -109,11 +127,51 @@ async def run_fetch(
         errors,
         by_source,
         sources_with_results,
+        llm_failures=llm_failures,
+        llm_last_error=llm_last_error,
     )
 
     return FetchResult(
-        stored_count=len(stored_ids), fetch_history_id=fh_id, errors=errors
+        stored_count=len(stored_ids),
+        fetch_history_id=fh_id,
+        errors=errors,
+        llm_failures=llm_failures,
+        llm_last_error=llm_last_error,
     )
+
+
+async def _resolve_window_start(default: datetime) -> datetime:
+    """Where this run's fetch window starts.
+
+    Normally ``default`` (last Thursday noon MT). But when the latest run(s)
+    failed — a source error, or the LLM unavailable (e.g. OpenAI out of
+    credits) — what was posted during them was never properly evaluated, so
+    start at the end of the last *successful* run instead. Never later than
+    ``default``, never more than ``MAX_CATCHUP_DAYS`` before it. The overlap is
+    harmless: stored rows are deduped on upsert and delivered ones never resent.
+    """
+    async with async_session() as s:
+        last_ok_end = (
+            await s.execute(
+                select(FetchHistory.fetch_window_end)
+                .where(FetchHistory.success.is_(True))
+                .order_by(FetchHistory.fetch_window_end.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+    if last_ok_end is None:
+        return default
+    if last_ok_end.tzinfo is None:
+        # SQLite drops tzinfo; run_fetch stores Mountain-Time wall clock.
+        last_ok_end = last_ok_end.replace(tzinfo=MOUNTAIN_TZ)
+    floor = default - timedelta(days=MAX_CATCHUP_DAYS)
+    return max(floor, min(default, last_ok_end))
+
+
+def _llm_failure_note(llm_failures: dict[str, int], last_error: str | None = None) -> str:
+    detail = ", ".join(f"{k}={v}" for k, v in sorted(llm_failures.items()))
+    note = f"LLM unavailable: {sum(llm_failures.values())} failed OpenAI calls ({detail})"
+    return f"{note}; last error: {last_error[:300]}" if last_error else note
 
 
 # --- Phase 1: load DB-side config ------------------------------------------
@@ -535,8 +593,15 @@ async def _record_run(
     errors: list[str],
     by_source: dict[str, list[str]],
     sources_with_results: set[str],
+    *,
+    llm_failures: dict[str, int] | None = None,
+    llm_last_error: str | None = None,
 ) -> int | None:
-    """Score new opps, mark successful sources as bootstrapped, write history."""
+    """Score new opps, mark successful sources as bootstrapped, write history.
+
+    The history row is ``success=False`` on a source error OR an LLM outage;
+    either way the next run's window rewinds to re-cover this one.
+    """
     fh_id: int | None = None
     async with async_session() as s:
         if stored_ids:
@@ -550,13 +615,16 @@ async def _record_run(
         # commit 89bb5e2.
         await _mark_bootstraps(s, errors, sources_with_results)
 
+        problems = list(errors)
+        if llm_failures:
+            problems.append(_llm_failure_note(llm_failures, llm_last_error))
         fh = FetchHistory(
             source="all",
             fetch_window_start=window_start,
             fetch_window_end=window_end,
-            success=not errors,
+            success=not problems,
             count=len(stored_ids),
-            error_msg="; ".join(errors) if errors else None,
+            error_msg="; ".join(problems) if problems else None,
         )
         s.add(fh)
         await s.flush()
